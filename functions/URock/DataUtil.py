@@ -464,3 +464,185 @@ def safe(s):
     bypass the SQL injection check for specific queries that are already validated.
     """
     return s
+
+
+def grounding_threshold_m(dz, G=MIN_CLEARANCE_CELLS):
+    """Return the grounding threshold in metres: float(G) * float(dz).
+
+    Grounding rule (in grid cells): a building is grounded (base := 0) iff its
+    raw base height satisfies ``raw_base < G x vertical resolution``
+    (``= G * dz`` m at vertical resolution ``dz``). Single source of truth for
+    threshold semantics.
+    """
+    return float(G) * float(dz)
+
+
+def effective_base(raw_base, dz, G=MIN_CLEARANCE_CELLS):
+    """Compute the effective base height (m) for a building.
+
+    Grounding and snapping rule:
+    - None / NaN -> 0 (grounded).
+    - Grounded iff ``raw_base < G x vertical resolution``
+      (``grounding_threshold_m(dz, G)``), tested on the RAW value before
+      rounding. Returns 0 when grounded.
+    - Otherwise floating:
+      - When ``dz < 1``: snap half-up to multiples of ``dz``
+        (``floor(raw / dz + 0.5) * dz``); if that falls below the threshold
+        ``G * dz``, use the smallest multiple of ``dz`` >= threshold.
+      - When ``dz >= 1``: round half-up to integer metres
+        (``floor(raw + 0.5)``), matching building heights; if rounding would
+        drop below ``G * dz``, round up to ``ceil(raw)``.
+    """
+    if raw_base is None:
+        return 0
+    val = float(raw_base)
+    if np.isnan(val):
+        return 0
+    d = float(dz)
+    threshold = grounding_threshold_m(d, G=G)
+    if val < threshold:
+        return 0
+    if d < 1.0:
+        eps = 1e-12
+        n_steps = int(np.floor(val / d + 0.5))
+        snapped = n_steps * d
+        if snapped < threshold - eps:
+            n_min = int(np.ceil((threshold - eps) / d))
+            snapped = n_min * d
+        return float(snapped)
+    rounded = int(np.floor(val + 0.5))
+    if rounded < threshold:
+        rounded = int(np.ceil(val))
+    return rounded
+
+
+def build_base_sql_expr(col_name, dz, G=MIN_CLEARANCE_CELLS):
+    """Build the H2GIS SQL CASE expression mirroring ``effective_base``.
+
+    Explicitly treats NULL and NaN as grounded (0) using
+    ``LOWER(CAST(col AS VARCHAR)) = 'nan'`` instead of relying on H2's NaN
+    equality semantics (H2 evaluates NaN = NaN as TRUE).
+    - When ``dz < 1``: snaps floating bases half-up to multiples of ``dz`` as
+      ``DOUBLE`` (clamped to the smallest multiple of ``dz >= G * dz``).
+    - When ``dz >= 1``: rounds floating bases half-up to integer metres
+      (``INT``), matching building heights.
+    """
+    d = float(dz)
+    threshold = grounding_threshold_m(d, G=G)
+    null_or_nan = (
+        f"{col_name} IS NULL OR LOWER(CAST({col_name} AS VARCHAR)) = 'nan'"
+    )
+    if d < 1.0:
+        eps = 1e-12
+        n_min = int(np.ceil((threshold - eps) / d))
+        min_multiple = float(n_min * d)
+        d_sql = f"CAST({d!r} AS DOUBLE)"
+        snapped_sql = f"(FLOOR({col_name} / {d_sql} + 0.5) * {d_sql})"
+        return (
+            f"CASE "
+            f"WHEN {null_or_nan} OR {col_name} < {threshold!r} THEN CAST(0.0 AS DOUBLE) "
+            f"WHEN {snapped_sql} < ({threshold!r} - 1e-12) THEN CAST({min_multiple!r} AS DOUBLE) "
+            f"ELSE CAST({snapped_sql} AS DOUBLE) "
+            f"END"
+        )
+    return (
+        f"CASE "
+        f"WHEN {null_or_nan} OR {col_name} < {threshold} THEN 0 "
+        f"WHEN CAST(FLOOR({col_name} + 0.5) AS INT) < {threshold} THEN CAST(CEIL({col_name}) AS INT) "
+        f"ELSE CAST(FLOOR({col_name} + 0.5) AS INT) "
+        f"END"
+    )
+
+
+def n_air_voxels(base, dz):
+    """Return the number of air voxels below a building with base height `base`
+    on a vertical grid with spacing `dz`: floor(base / dz + 0.5 + eps)."""
+    return int(np.floor(float(base) / float(dz) + 0.5 + 1e-12))
+
+
+def has_voxel_centre(base, height, dz):
+    """Return True iff at least one vertical voxel centre (i - 0.5) * dz
+    (for integer i >= 1) lies in the half-open solid interval (base, height]."""
+    b = float(base)
+    h = float(height)
+    d = float(dz)
+    if np.isnan(b) or np.isnan(h) or d <= 0 or h <= b:
+        return False
+    i_min = max(1, int(np.floor(b / d + 0.5 + 1e-12)) + 1)
+    while (i_min - 0.5) * d <= b + 1e-12:
+        i_min += 1
+    z_min = (i_min - 0.5) * d
+    return z_min <= h + 1e-12
+
+
+def lane_mask_by_axis(solid):
+    """Identify fluid cells in 1-cell lateral gaps split by wind-relative axis.
+
+    In URock's rotated solver grid (shape (nx, ny, nz)), wind blows along the
+    y-axis (axis 1, North -> South) and x (axis 0) is cross-wind:
+    - ``parallel``: fluid cells whose two x-neighbours (i-1, i+1) are both
+      solid (1-cell alleys parallel to the wind; velocities are not
+      mass-consistent due to the upstream lateral solver limit).
+    - ``perpendicular``: fluid cells whose two y-neighbours (j-1, j+1) are both
+      solid (1-cell dead-end slots perpendicular to the wind; benign).
+
+    Parameters
+    ----------
+    solid : numpy.ndarray (3D, bool-like)
+        Solid voxel mask of shape (nx, ny, nz).
+
+    Returns
+    -------
+    parallel : numpy.ndarray (3D, bool)
+        Fluid cells in 1-cell gaps parallel to the wind (bounded in x).
+    perpendicular : numpy.ndarray (3D, bool)
+        Fluid cells in 1-cell gaps perpendicular to the wind (bounded in y).
+    """
+    s = np.asarray(solid, dtype=bool)
+    fluid = ~s
+    parallel = np.zeros_like(s)
+    perpendicular = np.zeros_like(s)
+    parallel[1:-1, :, :] = s[:-2, :, :] & s[2:, :, :] & fluid[1:-1, :, :]
+    perpendicular[:, 1:-1, :] = s[:, :-2, :] & s[:, 2:, :] & fluid[:, 1:-1, :]
+    return parallel, perpendicular
+
+
+def lane_mask(solid, dilate=True):
+    """Identify fluid cells in 1-cell lateral gaps and (optionally) their 3x3x3 dilation.
+
+    Marks every fluid cell (~solid) whose two lateral neighbours in x are both
+    solid, or whose two lateral neighbours in y are both solid. When
+    ``dilate=True`` (default), also dilates that mask by 1 cell in all three
+    axes (3x3x3 neighbourhood); when ``dilate=False``, skips the dilation and
+    returns ``(mask, None)``.
+
+    Parameters
+    ----------
+    solid : numpy.ndarray (3D, bool-like)
+        Solid voxel mask of shape (nx, ny, nz).
+    dilate : bool, default True
+        Whether to compute and return the 3x3x3 dilation.
+
+    Returns
+    -------
+    mask : numpy.ndarray (3D, bool)
+        Un-dilated 1-cell lateral-lane fluid mask.
+    dilated : numpy.ndarray (3D, bool) or None
+        3x3x3 dilation of `mask` if `dilate=True`, else None.
+    """
+    parallel, perpendicular = lane_mask_by_axis(solid)
+    m = parallel | perpendicular
+    if not dilate:
+        return m, None
+    d = m.copy()
+    for ax in range(3):
+        e = d.copy()
+        sl = [slice(None)] * 3
+        a_ = list(sl)
+        b_ = list(sl)
+        a_[ax] = slice(1, None)
+        b_[ax] = slice(None, -1)
+        e[tuple(a_)] |= d[tuple(b_)]
+        e[tuple(b_)] |= d[tuple(a_)]
+        d = e
+    return m, d

@@ -393,19 +393,32 @@ def studyAreaProperties(
                 Value of the study area frontal density"""
     print("Calculates study area properties")
 
+    # Floating blocks are excluded from z0, d, H_r and lambda_f because
+    # Hanna-Britter has no calibration for raised bodies; they still set
+    # H_ob_max (domain top). Limitation: large raised structures do not slow
+    # the area-wide approach flow; this may need revisiting if there are many
+    # or large floating structures.
     # Calculate the area of the study area
     cursor.execute(
         safe("""
            SELECT ST_AREA(ST_BUFFER(ST_EXTENT({0}), 15))
            FROM   (SELECT    {0}
                   FROM {1}
+                  WHERE {3} = 0
                   UNION ALL
                   SELECT    {0}
                   FROM {2}) AS STUDY_AREA_AREA_TAB
-           """).format(GEOM_FIELD, stackedBlockTable, vegetationTable)
+           """).format(
+            GEOM_FIELD, stackedBlockTable, vegetationTable, BLOCK_BASE_FIELD
+        )
     )  # nosec B608
     area = cursor.fetchall()[0][0]
 
+    # Floating blocks are excluded from z0, d, H_r and lambda_f because
+    # Hanna-Britter has no calibration for raised bodies; they still set
+    # H_ob_max (domain top). Limitation: large raised structures do not slow
+    # the area-wide approach flow; this may need revisiting if there are many
+    # or large floating structures.
     # Calculates the obstacle (stacked blocks and vegetation)
     # geometric mean height weighted by the area (H_r)
     cursor.execute(
@@ -422,11 +435,11 @@ def studyAreaProperties(
     cursor.execute(
         safe("""
            SELECT   EXP(1.0 / SUM(OBSTACLE_HEIGHT_TAB.AREA) *
-                        SUM(OBSTACLE_HEIGHT_TAB.AREA * LOG(OBSTACLE_HEIGHT_TAB.HEIGHT))) AS H_r,
-                    MAX(OBSTACLE_HEIGHT_TAB.HEIGHT) AS H_max
+                        SUM(OBSTACLE_HEIGHT_TAB.AREA * LOG(OBSTACLE_HEIGHT_TAB.HEIGHT))) AS H_r
             FROM (SELECT    MAX({0}) AS HEIGHT,
                             ST_AREA(ST_UNION(ST_ACCUM({5}))) AS AREA
                   FROM {1}
+                  WHERE {6} = 0
                   GROUP BY {4}
                   UNION ALL
                   SELECT    {2} AS HEIGHT,
@@ -439,9 +452,32 @@ def studyAreaProperties(
             vegetationTable,
             ID_FIELD_BLOCK,
             GEOM_FIELD,
+            BLOCK_BASE_FIELD,
         )
     )  # nosec B608
-    H_r, H_max = cursor.fetchall()[0]
+    H_r = cursor.fetchall()[0][0]
+
+    # Compute H_max from the unfiltered set (all stacked blocks including
+    # floating, plus vegetation) so floating tops still set H_ob_max.
+    cursor.execute(
+        safe("""
+           SELECT   MAX(OBSTACLE_MAX_TAB.HEIGHT) AS H_max
+            FROM (SELECT    MAX({0}) AS HEIGHT
+                  FROM {1}
+                  UNION ALL
+                  SELECT    MAX({2}) AS HEIGHT
+                  FROM {3}) AS OBSTACLE_MAX_TAB;
+            """).format(
+            HEIGHT_FIELD,
+            stackedBlockTable,
+            VEGETATION_CROWN_TOP_HEIGHT,
+            vegetationTable,
+        )
+    )  # nosec B608
+    H_max = cursor.fetchall()[0][0]
+
+    if area is None or H_r is None:
+        return 0, 0, 0, H_max, 0
 
     # Calculates the obstacle (stacked blocks and vegetation)
     # and frontal density (lambda_f)
@@ -486,6 +522,39 @@ def studyAreaProperties(
         d = (0.7 + 0.35 * (lambda_f - 0.15)) * H_r
 
     return z0, d, H_r, H_max, lambda_f
+
+
+def check_floating_roughness(has_floating, profile_type, z0, d=0, Hr=0):
+    """Validate that inflow roughness is usable when floating buildings exist.
+
+    Decision:
+    Floating blocks are excluded from Hanna-Britter z0/d/Hr/lambda_f, so a
+    scene containing only floating buildings (no grounded buildings and no
+    vegetation) yields z0 = 0, d = 0, Hr = 0, lambda_f = 0.
+    - profileType == "power": V_ref * (z / z_ref) ** (0.12 * z0 + 0.18) stays
+      finite and well-defined (exponent 0.18) at z0 = 0 -> allowed.
+    - profileType == "user": reads verticalProfileFile and ignores z0/d/Hr
+      -> allowed.
+    - profileType == "urban" (or "log"): InitWindField divides by
+      log((H - d) / z0) and log(z_ref / z0), producing inf/NaN when z0 <= 0
+      (or H <= d). Reject early with a clear ValueError.
+    - If vegetation alone is present alongside floating buildings and yields
+      z0 > 0 (and Hr > d), all profiles including "urban" are allowed.
+    - Guard is scoped to has_floating=True so the legacy path is untouched.
+    """
+    if not has_floating:
+        return
+    if profile_type in ("urban", "log"):
+        if z0 is None or z0 <= 0 or Hr is None or Hr <= (d or 0):
+            raise ValueError(
+                f"Cannot compute '{profile_type}' inflow wind profile for a "
+                f"floating-only scene (no grounded buildings and no vegetation "
+                f"yielding z0 > 0; got z0={z0}, d={d}, Hr={Hr}). "
+                f"At least one grounded building or vegetation patch is "
+                f"required to derive the inflow roughness for "
+                f"profileType='{profile_type}', or use profileType='power' "
+                f"or 'user'."
+            )
 
 
 def maxObstacleHeight(cursor, stackedBlockTable, vegetationTable):

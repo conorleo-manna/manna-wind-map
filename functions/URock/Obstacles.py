@@ -141,26 +141,136 @@ def createsBlocks(
     blockTable = DataUtil.prefix("block_table", prefix=prefix)
     stackedBlockTable = DataUtil.prefix("stacked_block_table", prefix=prefix)
 
+    # Detect whether any building is floating (BLOCK_BASE > 0)
+    inputCols = [
+        c.upper()
+        for c in DataUtil.getColumns(cursor=cursor, tableName=inputBuildings)
+    ]
+    hasBaseCol = BLOCK_BASE_FIELD.upper() in inputCols
+    hasFloating = False
+    if hasBaseCol:
+        cursor.execute(
+            safe("SELECT COUNT(*) FROM {0} WHERE {1} > 0").format(
+                inputBuildings, BLOCK_BASE_FIELD
+            )
+        )
+        hasFloating = cursor.fetchall()[0][0] > 0
+
     # Creates the block (a method based on network - such as H2network
     # would be much more efficient)
-    cursor.execute(
-        safe("""
-       DROP TABLE IF EXISTS {0};
-       CREATE TABLE {0}
-            AS SELECT EXPLOD_ID AS {1}, ST_MAKEVALID(ST_SIMPLIFY(ST_NORMALIZE({2}), {5})) AS {2}
-            FROM ST_EXPLODE ('(SELECT ST_UNION(ST_ACCUM(ST_BUFFER({2},{3},''join=mitre'')))
-                             AS {2} FROM {4})');
-            """).format(
-            blockTable,
-            ID_FIELD_BLOCK,
-            GEOM_FIELD,
-            snappingTolerance,
-            inputBuildings,
-            GEOMETRY_SIMPLIFICATION_DISTANCE,
+    if not hasFloating:
+        # Legacy SQL verbatim (same EXPLOD_ID numbering), carrying BLOCK_BASE=0
+        cursor.execute(
+            safe("""
+           DROP TABLE IF EXISTS {0};
+           CREATE TABLE {0}
+                AS SELECT EXPLOD_ID AS {1}, ST_MAKEVALID(ST_SIMPLIFY(ST_NORMALIZE({2}), {5})) AS {2},
+                          0 AS {6}
+                FROM ST_EXPLODE ('(SELECT ST_UNION(ST_ACCUM(ST_BUFFER({2},{3},''join=mitre'')))
+                                 AS {2} FROM {4})');
+                """).format(
+                blockTable,
+                ID_FIELD_BLOCK,
+                GEOM_FIELD,
+                snappingTolerance,
+                inputBuildings,
+                GEOMETRY_SIMPLIFICATION_DISTANCE,
+                BLOCK_BASE_FIELD,
+            )
         )
-    )
+    else:
+        # Run legacy SQL on the grounded subset unchanged (keeps legacy IDs)
+        cursor.execute(
+            safe("SELECT COUNT(*) FROM {0} WHERE {1} = 0").format(
+                inputBuildings, BLOCK_BASE_FIELD
+            )
+        )
+        hasGrounded = cursor.fetchall()[0][0] > 0
+        if hasGrounded:
+            cursor.execute(
+                safe("""
+               DROP TABLE IF EXISTS {0};
+               CREATE TABLE {0}
+                    AS SELECT EXPLOD_ID AS {1}, ST_MAKEVALID(ST_SIMPLIFY(ST_NORMALIZE({2}), {5})) AS {2},
+                              CAST(0.0 AS DOUBLE) AS {6}
+                    FROM ST_EXPLODE ('(SELECT ST_UNION(ST_ACCUM(ST_BUFFER({2},{3},''join=mitre'')))
+                                     AS {2} FROM {4} WHERE {6} = 0)');
+                    """).format(
+                    blockTable,
+                    ID_FIELD_BLOCK,
+                    GEOM_FIELD,
+                    snappingTolerance,
+                    inputBuildings,
+                    GEOMETRY_SIMPLIFICATION_DISTANCE,
+                    BLOCK_BASE_FIELD,
+                )
+            )
+            cursor.execute(
+                safe("SELECT COALESCE(MAX({0}), 0) FROM {1}").format(
+                    ID_FIELD_BLOCK, blockTable
+                )
+            )
+            nextId = int(cursor.fetchall()[0][0])
+        else:
+            cursor.execute(
+                safe("""
+               DROP TABLE IF EXISTS {0};
+               CREATE TABLE {0}({1} INT, {2} GEOMETRY, {3} DOUBLE);
+                """).format(
+                    blockTable,
+                    ID_FIELD_BLOCK,
+                    GEOM_FIELD,
+                    BLOCK_BASE_FIELD,
+                )
+            )
+            nextId = 0
 
-    # Identify building/block relations and convert building height to integer
+        # Union floating buildings per distinct base separately, numbered after
+        # the grounded max ID
+        cursor.execute(
+            safe("""
+            SELECT DISTINCT {1} FROM {0}
+            WHERE {1} > 0
+            ORDER BY {1}
+            """).format(inputBuildings, BLOCK_BASE_FIELD)
+        )
+        floatingBases = [float(r[0]) for r in cursor.fetchall()]
+        for base_i in floatingBases:
+            cursor.execute(
+                safe("""
+                INSERT INTO {0}({1}, {2}, {6})
+                SELECT {7} + EXPLOD_ID AS {1},
+                       ST_MAKEVALID(ST_SIMPLIFY(ST_NORMALIZE({2}), {5})) AS {2},
+                       CAST({8} AS DOUBLE) AS {6}
+                FROM ST_EXPLODE ('(SELECT ST_UNION(ST_ACCUM(ST_BUFFER({2},{3},''join=mitre'')))
+                                 AS {2} FROM {4} WHERE ABS({6} - {8}) < 1e-9)');
+                """).format(
+                    blockTable,
+                    ID_FIELD_BLOCK,
+                    GEOM_FIELD,
+                    snappingTolerance,
+                    inputBuildings,
+                    GEOMETRY_SIMPLIFICATION_DISTANCE,
+                    BLOCK_BASE_FIELD,
+                    nextId,
+                    repr(base_i),
+                )
+            )
+            cursor.execute(
+                safe("SELECT COALESCE(MAX({0}), {1}) FROM {2}").format(
+                    ID_FIELD_BLOCK, nextId, blockTable
+                )
+            )
+            nextId = int(cursor.fetchall()[0][0])
+
+    # Identify building/block relations and convert building height to integer.
+    # When floating buildings exist, match on BLOCK_BASE as well so abutting
+    # buildings of different base heights never cross-join across the buffer.
+    baseJoinCond = (
+        f" AND ABS(a.{BLOCK_BASE_FIELD} - b.{BLOCK_BASE_FIELD}) < 1e-9"
+        if hasFloating
+        else ""
+    )
     cursor.execute(
         safe("""
        {7};
@@ -168,9 +278,9 @@ def createsBlocks(
        DROP TABLE IF EXISTS {0};
         CREATE TABLE {0}
                 AS SELECT   a.{1}, a.{2}, CAST(a.{3} AS INT) AS {3}, b.{4},
-                            b.{2} AS GEOM_BLOCK
+                            b.{2} AS GEOM_BLOCK, b.{9}
                 FROM    {5} AS a, {6} AS b
-                WHERE   a.{2} && b.{2} AND ST_INTERSECTS(a.{2}, b.{2});
+                WHERE   a.{2} && b.{2} AND ST_INTERSECTS(a.{2}, b.{2}){10};
         """).format(
             correlTable,
             ID_FIELD_BUILD,
@@ -185,6 +295,8 @@ def createsBlocks(
             DataUtil.createIndex(
                 tableName=blockTable, fieldName=GEOM_FIELD, isSpatial=True
             ),
+            BLOCK_BASE_FIELD,
+            baseJoinCond,
         )
     )
 
@@ -201,20 +313,10 @@ def createsBlocks(
             )
         )
     )
-    cursor.execute(safe("""
-       SELECT DISTINCT a.{2}
-       FROM {0} AS a RIGHT JOIN (SELECT {1} FROM {0} GROUP BY {1}) AS b
-       ON a.{1} = b.{1};
-       """).format(correlTable, ID_FIELD_BLOCK, HEIGHT_FIELD))
-    listOfHeight = cursor.fetchall()
-    if len(listOfHeight) > 0:
-        df_listOfHeight = (
-            pd.DataFrame(listOfHeight).dropna()[0].astype(int).values
-        )
 
-        # Create stacked blocks according to building blocks and height
-        listOfSqlQueries = [  # nosec B608
-            f""" SELECT {ID_FIELD_BLOCK}, ST_MAKEVALID(ST_NORMALIZE({GEOM_FIELD})) AS {GEOM_FIELD} , {height_i} AS {HEIGHT_FIELD}
+    def _build_stacked_height_queries(correl_tab, heights):
+        return [  # nosec B608
+            f""" SELECT {ID_FIELD_BLOCK}, ST_MAKEVALID(ST_NORMALIZE({GEOM_FIELD})) AS {GEOM_FIELD} , {height_i} AS {HEIGHT_FIELD}, {BLOCK_BASE_FIELD}
                 FROM ST_EXPLODE('(SELECT ST_MAKEVALID(ST_SNAP(ST_SIMPLIFY(ST_UNION(ST_ACCUM(ST_BUFFER(a.{GEOM_FIELD},
                                                                                         {snappingTolerance},
                                                                                         ''join=mitre''))),
@@ -222,48 +324,186 @@ def createsBlocks(
                                                              a.GEOM_BLOCK,
                                                              {snappingTolerance})
                                                         ) AS {GEOM_FIELD},
-                                        a.{ID_FIELD_BLOCK} AS {ID_FIELD_BLOCK}
-                                FROM {correlTable} AS a RIGHT JOIN (SELECT {ID_FIELD_BLOCK}
-                                                         FROM {correlTable}
+                                        a.{ID_FIELD_BLOCK} AS {ID_FIELD_BLOCK},
+                                        MIN(a.{BLOCK_BASE_FIELD}) AS {BLOCK_BASE_FIELD}
+                                FROM {correl_tab} AS a RIGHT JOIN (SELECT {ID_FIELD_BLOCK}
+                                                         FROM {correl_tab}
                                                          WHERE {HEIGHT_FIELD}={height_i}) AS b
                                 ON a.{ID_FIELD_BLOCK}=b.{ID_FIELD_BLOCK} WHERE a.{HEIGHT_FIELD}>={height_i}
                                 GROUP BY a.{ID_FIELD_BLOCK})')
                  WHERE ST_ISEMPTY({GEOM_FIELD}) IS FALSE
                                 """
-            for height_i in df_listOfHeight
-        ]  # nosec B608
-        cursor.execute(f"""
-            DROP TABLE IF EXISTS {stackedBlockTable};
-            CREATE TABLE {stackedBlockTable}({ID_FIELD_STACKED_BLOCK} BIGINT AUTO_INCREMENT,
-                                             {ID_FIELD_BLOCK} INT,
-                                             {GEOM_FIELD} GEOMETRY,
-                                             {HEIGHT_FIELD} INT)
-                AS SELECT   CAST((row_number() over()) as Integer) AS {ID_FIELD_STACKED_BLOCK},
-                            {ID_FIELD_BLOCK},
-                            {GEOM_FIELD},
-                            {HEIGHT_FIELD}
-                FROM ({" UNION ALL ".join(listOfSqlQueries)})
-                """)  # nosec B608
+            for height_i in heights
+        ]
 
+    tablesToDrop = [correlTable]
+
+    if not hasFloating:
+        # Legacy SQL path verbatim
+        cursor.execute(safe("""
+           SELECT DISTINCT a.{2}
+           FROM {0} AS a RIGHT JOIN (SELECT {1} FROM {0} GROUP BY {1}) AS b
+           ON a.{1} = b.{1};
+           """).format(correlTable, ID_FIELD_BLOCK, HEIGHT_FIELD))
+        listOfHeight = cursor.fetchall()
+        if len(listOfHeight) > 0:
+            df_listOfHeight = (
+                pd.DataFrame(listOfHeight).dropna()[0].astype(int).values
+            )
+
+            # Create stacked blocks according to building blocks and height
+            listOfSqlQueries = _build_stacked_height_queries(
+                correlTable, df_listOfHeight
+            )
+            cursor.execute(f"""
+                DROP TABLE IF EXISTS {stackedBlockTable};
+                CREATE TABLE {stackedBlockTable}({ID_FIELD_STACKED_BLOCK} BIGINT AUTO_INCREMENT,
+                                                 {ID_FIELD_BLOCK} INT,
+                                                 {GEOM_FIELD} GEOMETRY,
+                                                 {HEIGHT_FIELD} INT,
+                                                 {BLOCK_BASE_FIELD} INT)
+                    AS SELECT   CAST((row_number() over()) as Integer) AS {ID_FIELD_STACKED_BLOCK},
+                                {ID_FIELD_BLOCK},
+                                {GEOM_FIELD},
+                                {HEIGHT_FIELD},
+                                {BLOCK_BASE_FIELD}
+                    FROM ({" UNION ALL ".join(listOfSqlQueries)})
+                    """)  # nosec B608
+
+        else:
+            # Create an empty block table
+            cursor.execute(
+                safe("""
+                DROP TABLE IF EXISTS {0};
+                CREATE TABLE {0}({1} BIGINT AUTO_INCREMENT, {2} INT, {3} GEOMETRY, {4} INT, {5} INT)
+                """).format(
+                    stackedBlockTable,
+                    ID_FIELD_STACKED_BLOCK,
+                    ID_FIELD_BLOCK,
+                    GEOM_FIELD,
+                    HEIGHT_FIELD,
+                    BLOCK_BASE_FIELD,
+                )
+            )
     else:
-        # Create an empty block table
+        # Floating path: build grounded stacked blocks first with the
+        # exact legacy SQL on the grounded subset so grounded ID_STACKED_BLOCK
+        # values are identical to a grounded-only run even when a floating
+        # tier shares a height with a grounded tier, then append floating tiers
+        # offset after the grounded max ID.
+        correlGrounded = DataUtil.postfix("correl_grounded")
+        correlFloating = DataUtil.postfix("correl_floating")
+        tablesToDrop.extend([correlGrounded, correlFloating])
+
         cursor.execute(
             safe("""
             DROP TABLE IF EXISTS {0};
-            CREATE TABLE {0}({1} BIGINT AUTO_INCREMENT, {2} INT, {3} GEOMETRY, {4} INT)
+            CREATE TABLE {0} AS SELECT * FROM {2} WHERE {3} = 0;
+            {4};
+            DROP TABLE IF EXISTS {1};
+            CREATE TABLE {1} AS SELECT * FROM {2} WHERE {3} > 0;
+            {5};
             """).format(
-                stackedBlockTable,
-                ID_FIELD_STACKED_BLOCK,
-                ID_FIELD_BLOCK,
-                GEOM_FIELD,
-                HEIGHT_FIELD,
+                correlGrounded,
+                correlFloating,
+                correlTable,
+                BLOCK_BASE_FIELD,
+                DataUtil.createIndex(
+                    tableName=correlGrounded,
+                    fieldName=ID_FIELD_BLOCK,
+                    isSpatial=False,
+                ),
+                DataUtil.createIndex(
+                    tableName=correlFloating,
+                    fieldName=ID_FIELD_BLOCK,
+                    isSpatial=False,
+                ),
             )
         )
+
+        # 1. Grounded stacked blocks (exact legacy SQL on grounded subset)
+        cursor.execute(safe("""
+           SELECT DISTINCT a.{2}
+           FROM {0} AS a RIGHT JOIN (SELECT {1} FROM {0} GROUP BY {1}) AS b
+           ON a.{1} = b.{1};
+           """).format(correlGrounded, ID_FIELD_BLOCK, HEIGHT_FIELD))
+        listOfGroundedHeight = cursor.fetchall()
+        if len(listOfGroundedHeight) > 0:
+            df_groundedHeight = (
+                pd.DataFrame(listOfGroundedHeight).dropna()[0].astype(int).values
+            )
+            groundedSqlQueries = _build_stacked_height_queries(
+                correlGrounded, df_groundedHeight
+            )
+            cursor.execute(f"""
+                DROP TABLE IF EXISTS {stackedBlockTable};
+                CREATE TABLE {stackedBlockTable}({ID_FIELD_STACKED_BLOCK} BIGINT AUTO_INCREMENT,
+                                                 {ID_FIELD_BLOCK} INT,
+                                                 {GEOM_FIELD} GEOMETRY,
+                                                 {HEIGHT_FIELD} INT,
+                                                 {BLOCK_BASE_FIELD} DOUBLE)
+                    AS SELECT   CAST((row_number() over()) as Integer) AS {ID_FIELD_STACKED_BLOCK},
+                                {ID_FIELD_BLOCK},
+                                {GEOM_FIELD},
+                                {HEIGHT_FIELD},
+                                {BLOCK_BASE_FIELD}
+                    FROM ({" UNION ALL ".join(groundedSqlQueries)})
+                    """)  # nosec B608
+            cursor.execute(
+                safe("SELECT COALESCE(MAX({0}), 0) FROM {1}").format(
+                    ID_FIELD_STACKED_BLOCK, stackedBlockTable
+                )
+            )
+            nextStackedId = int(cursor.fetchall()[0][0])
+        else:
+            cursor.execute(
+                safe("""
+                DROP TABLE IF EXISTS {0};
+                CREATE TABLE {0}({1} BIGINT AUTO_INCREMENT, {2} INT, {3} GEOMETRY, {4} INT, {5} DOUBLE)
+                """).format(
+                    stackedBlockTable,
+                    ID_FIELD_STACKED_BLOCK,
+                    ID_FIELD_BLOCK,
+                    GEOM_FIELD,
+                    HEIGHT_FIELD,
+                    BLOCK_BASE_FIELD,
+                )
+            )
+            nextStackedId = 0
+
+        # 2. Append floating stacked blocks offset after the grounded max ID
+        cursor.execute(safe("""
+           SELECT DISTINCT a.{2}
+           FROM {0} AS a RIGHT JOIN (SELECT {1} FROM {0} GROUP BY {1}) AS b
+           ON a.{1} = b.{1}
+           ORDER BY a.{2};
+           """).format(correlFloating, ID_FIELD_BLOCK, HEIGHT_FIELD))
+        listOfFloatingHeight = cursor.fetchall()
+        if len(listOfFloatingHeight) > 0:
+            df_floatingHeight = (
+                pd.DataFrame(listOfFloatingHeight).dropna()[0].astype(int).values
+            )
+            floatingSqlQueries = _build_stacked_height_queries(
+                correlFloating, df_floatingHeight
+            )
+            cursor.execute(f"""
+                INSERT INTO {stackedBlockTable}({ID_FIELD_STACKED_BLOCK},
+                                                {ID_FIELD_BLOCK},
+                                                {GEOM_FIELD},
+                                                {HEIGHT_FIELD},
+                                                {BLOCK_BASE_FIELD})
+                SELECT  {nextStackedId} + CAST((row_number() over()) as Integer) AS {ID_FIELD_STACKED_BLOCK},
+                        {ID_FIELD_BLOCK},
+                        {GEOM_FIELD},
+                        {HEIGHT_FIELD},
+                        {BLOCK_BASE_FIELD}
+                FROM ({" UNION ALL ".join(floatingSqlQueries)})
+                """)  # nosec B608
 
     if not DEBUG:
         # Drop intermediate tables
         cursor.execute(
-            "DROP TABLE IF EXISTS {0}".format(",".join([correlTable]))
+            "DROP TABLE IF EXISTS {0}".format(",".join(tablesToDrop))
         )
 
     return blockTable, stackedBlockTable
@@ -346,14 +586,14 @@ def identifyBlockAndCavityBase(cursor, stackedBlockTable, prefix=PREFIX_NAME):
         )
     )
 
-    # Set the base height to ground base buildings...
+    # Set the base height to ground/block base for lowest-tier buildings...
     cursor.execute(
         safe("""
        {8};
        {9};
        DROP TABLE IF EXISTS {4};
        CREATE TABLE {4}
-           AS SELECT   b.{1}, b.{2}, b.{5}, b.{3}, COALESCE(a.{6}, 0) AS {6},
+           AS SELECT   b.{1}, b.{2}, b.{5}, b.{3}, COALESCE(a.{6}, b.{10}) AS {6},
                        COALESCE(a.AREA_RATIO, 0) AS AREA_RATIO
            FROM {0} AS a RIGHT JOIN {7} AS b ON a.{5} = b.{5}
        """).format(
@@ -375,6 +615,7 @@ def identifyBlockAndCavityBase(cursor, stackedBlockTable, prefix=PREFIX_NAME):
                 fieldName=ID_FIELD_STACKED_BLOCK,
                 isSpatial=False,
             ),
+            BLOCK_BASE_FIELD,
         )
     )
 
@@ -461,8 +702,9 @@ def identifyBlockAndCavityBase(cursor, stackedBlockTable, prefix=PREFIX_NAME):
        DROP TABLE IF EXISTS {3};
        CREATE TABLE {3}
            AS SELECT   a.{1}, a.{4}, a.{5}, a.{8},
-                       COALESCE(b.{6}, 0) AS {6},
-                       COALESCE(b.{7}, 0) AS {7}
+                       COALESCE(b.{6}, a.{11}) AS {6},
+                       COALESCE(b.{7}, 0) AS {7},
+                       a.{11}
            FROM {0} AS a LEFT JOIN {2} AS b ON a.{1} = b.{1}
        """).format(
             stackedBlockTable,
@@ -484,6 +726,7 @@ def identifyBlockAndCavityBase(cursor, stackedBlockTable, prefix=PREFIX_NAME):
                 fieldName=ID_FIELD_STACKED_BLOCK,
                 isSpatial=False,
             ),
+            BLOCK_BASE_FIELD,
         )
     )
 

@@ -48,11 +48,13 @@ from .GlobalVariables import (
     WINDSPEED_X,
     WINDSPEED_Y,
     WINDSPEED_Z,
+    SOLID,
     VERT_WIND,
     Z,
     OUTPUT_FILENAME,
     PREFIX_NAME,
     BASE_HEIGHT_FIELD,
+    BLOCK_BASE_FIELD,
     HEIGHT_FIELD,
 )
 from datetime import datetime
@@ -80,6 +82,7 @@ def saveBasicOutputs(
     saveNetcdf=True,
     prefix_name=PREFIX_NAME,
     tmp_dir=TEMPO_DIRECTORY,
+    solid=None,
 ):
 
     # Get the srid of the input geometry
@@ -135,6 +138,7 @@ def saveBasicOutputs(
             urock_srid=srid,
             horizontal_res=meshSize,
             vertical_res=dz,
+            solid=solid,
         )
 
     horizOutputUrock = {
@@ -267,6 +271,7 @@ def saveToNetCDF(
     urock_srid,
     horizontal_res,
     vertical_res,
+    solid=None,
 ):
     """
     Create a netCDF file and save wind speed, direction and initial
@@ -337,6 +342,13 @@ def saveToNetCDF(
     windSpeed_x[:, :, :] = u
     windSpeed_y[:, :, :] = v
     windSpeed_z[:, :, :] = w
+    if solid is not None:
+        solid_var = wind3dGrp.createVariable(
+            SOLID, "i1", ("rlon", "rlat", "z")
+        )
+        solid_var[:, :, :] = np.asarray(solid, dtype=np.int8)
+        solid_var.units = "1"
+        solid_var.long_name = "solid obstacle mask (1=solid, 0=fluid)"
 
     # VERTICAL WIND PROFILE DATA
     # Creates a group within this file for the vertical wind profile
@@ -630,6 +642,25 @@ def saveRasterFile(
         )
 
 
+def _stacked_blocks_has_floating(stacked_blocks_path):
+    """Return True iff the stacked_blocks vector file contains any row with
+    BLOCK_BASE_FIELD > 0."""
+    gdf = gpd.read_file(stacked_blocks_path, ignore_geometry=True)
+    if gdf.empty:
+        return False
+    base_col = None
+    if BLOCK_BASE_FIELD in gdf.columns:
+        base_col = BLOCK_BASE_FIELD
+    else:
+        for c in gdf.columns:
+            if c.upper() == BLOCK_BASE_FIELD.upper():
+                base_col = c
+                break
+    if base_col is None:
+        return False
+    return bool((gdf[base_col].fillna(0) > 0).any())
+
+
 def interp_vec_to_rast(
     outputVectorFile,
     stacked_blocks,
@@ -743,79 +774,176 @@ def interp_vec_to_rast(
 
     # If there are buildings in the study area, need to set wind speed = 0
     if os.stat(stacked_blocks).st_size > 0:
-        # Rasterize the stacked blocks keeping the value of each stacked block
-        # base
-        block_base = processing.run(
-            "gdal:rasterize",
-            {
-                "INPUT": stacked_blocks,
-                "FIELD": BASE_HEIGHT_FIELD,
-                "BURN": 0,
-                "USE_Z": False,
-                "UNITS": 1,
-                "WIDTH": resX,
-                "HEIGHT": resY,
-                "EXTENT": extent,
-                "NODATA": None,
-                "OPTIONS": "",
-                "DATA_TYPE": 5,
-                "INIT": -9999,
-                "INVERT": False,
-                "EXTRA": "",
-                "OUTPUT": os.path.join(tmp_dir, f"block_base_{colname}.tif"),
-            },
-        )["OUTPUT"]
+        if _stacked_blocks_has_floating(stacked_blocks):
+            # Floating-building code path:
+            # 1. Sort stacked_blocks ascending by height so upper tiers burn last.
+            stacked_blocks_sorted = processing.run(
+                "native:orderbyexpression",
+                {
+                    "INPUT": stacked_blocks,
+                    "EXPRESSION": f'"{HEIGHT_FIELD}"',
+                    "ASCENDING": True,
+                    "NULLS_FIRST": False,
+                    "OUTPUT": os.path.join(
+                        tmp_dir,
+                        f"stacked_blocks_sorted_{colname}{OUTPUT_VECTOR_EXTENSION}",
+                    ),
+                },
+            )["OUTPUT"]
 
-        # Rasterize the stacked blocks keeping the value of each stacked block
-        # top
-        block_top = processing.run(
-            "gdal:rasterize",
-            {
-                "INPUT": stacked_blocks,
-                "FIELD": HEIGHT_FIELD,
-                "BURN": 0,
-                "USE_Z": False,
-                "UNITS": 1,
-                "WIDTH": resX,
-                "HEIGHT": resY,
-                "EXTENT": extent,
-                "NODATA": None,
-                "OPTIONS": "",
-                "DATA_TYPE": 5,
-                "INIT": -9999,
-                "INVERT": False,
-                "EXTRA": "",
-                "OUTPUT": os.path.join(tmp_dir, f"block_top_{colname}.tif"),
-            },
-        )["OUTPUT"]
+            # 2. Rasterize BLOCK_BASE as A and HEIGHT_ROO as B.
+            block_base = processing.run(
+                "gdal:rasterize",
+                {
+                    "INPUT": stacked_blocks_sorted,
+                    "FIELD": BLOCK_BASE_FIELD,
+                    "BURN": 0,
+                    "USE_Z": False,
+                    "UNITS": 1,
+                    "WIDTH": resX,
+                    "HEIGHT": resY,
+                    "EXTENT": extent,
+                    "NODATA": None,
+                    "OPTIONS": "",
+                    "DATA_TYPE": 5,
+                    "INIT": -9999,
+                    "INVERT": False,
+                    "EXTRA": "",
+                    "OUTPUT": os.path.join(
+                        tmp_dir, f"block_base_{colname}.tif"
+                    ),
+                },
+            )["OUTPUT"]
 
-        # Keep the values only when there is no building at this position
-        output_file_path = processing.run(
-            "gdal:rastercalculator",
-            {
-                "INPUT_A": block_base,
-                "BAND_A": 1,
-                "INPUT_B": block_top,
-                "BAND_B": 1,
-                "INPUT_C": interp_out,
-                "BAND_C": 1,
-                "INPUT_D": None,
-                "BAND_D": None,
-                "INPUT_E": None,
-                "BAND_E": None,
-                "INPUT_F": None,
-                "BAND_F": None,
-                "FORMULA": f"((A == -9999) + (A < {z_i})) * ((B == -9999) + (B < {z_i})) * C",
-                "NO_DATA": None,
-                "EXTENT_OPT": 0,
-                "PROJWIN": None,
-                "RTYPE": 5,
-                "OPTIONS": "",
-                "EXTRA": "",
-                "OUTPUT": outputFilePathAndNameBaseRaster
-                + OUTPUT_RASTER_EXTENSION,
-            },
-        )["OUTPUT"]
+            block_top = processing.run(
+                "gdal:rasterize",
+                {
+                    "INPUT": stacked_blocks_sorted,
+                    "FIELD": HEIGHT_FIELD,
+                    "BURN": 0,
+                    "USE_Z": False,
+                    "UNITS": 1,
+                    "WIDTH": resX,
+                    "HEIGHT": resY,
+                    "EXTENT": extent,
+                    "NODATA": None,
+                    "OPTIONS": "",
+                    "DATA_TYPE": 5,
+                    "INIT": -9999,
+                    "INVERT": False,
+                    "EXTRA": "",
+                    "OUTPUT": os.path.join(
+                        tmp_dir, f"block_top_{colname}.tif"
+                    ),
+                },
+            )["OUTPUT"]
+
+            # 3. Keep where no block (A == -9999), or z <= A (under base), or z > B (above top).
+            output_file_path = processing.run(
+                "gdal:rastercalculator",
+                {
+                    "INPUT_A": block_base,
+                    "BAND_A": 1,
+                    "INPUT_B": block_top,
+                    "BAND_B": 1,
+                    "INPUT_C": interp_out,
+                    "BAND_C": 1,
+                    "INPUT_D": None,
+                    "BAND_D": None,
+                    "INPUT_E": None,
+                    "BAND_E": None,
+                    "INPUT_F": None,
+                    "BAND_F": None,
+                    "FORMULA": f"(((A == -9999) + ({z_i} <= A) + ({z_i} > B)) > 0) * C",
+                    "NO_DATA": None,
+                    "EXTENT_OPT": 0,
+                    "PROJWIN": None,
+                    "RTYPE": 5,
+                    "OPTIONS": "",
+                    "EXTRA": "",
+                    "OUTPUT": outputFilePathAndNameBaseRaster
+                    + OUTPUT_RASTER_EXTENSION,
+                },
+            )["OUTPUT"]
+        else:
+            # Legacy code path (no floating blocks) - unchanged byte for byte
+            # Rasterize the stacked blocks keeping the value of each stacked block
+            # base
+            block_base = processing.run(
+                "gdal:rasterize",
+                {
+                    "INPUT": stacked_blocks,
+                    "FIELD": BASE_HEIGHT_FIELD,
+                    "BURN": 0,
+                    "USE_Z": False,
+                    "UNITS": 1,
+                    "WIDTH": resX,
+                    "HEIGHT": resY,
+                    "EXTENT": extent,
+                    "NODATA": None,
+                    "OPTIONS": "",
+                    "DATA_TYPE": 5,
+                    "INIT": -9999,
+                    "INVERT": False,
+                    "EXTRA": "",
+                    "OUTPUT": os.path.join(
+                        tmp_dir, f"block_base_{colname}.tif"
+                    ),
+                },
+            )["OUTPUT"]
+
+            # Rasterize the stacked blocks keeping the value of each stacked block
+            # top
+            block_top = processing.run(
+                "gdal:rasterize",
+                {
+                    "INPUT": stacked_blocks,
+                    "FIELD": HEIGHT_FIELD,
+                    "BURN": 0,
+                    "USE_Z": False,
+                    "UNITS": 1,
+                    "WIDTH": resX,
+                    "HEIGHT": resY,
+                    "EXTENT": extent,
+                    "NODATA": None,
+                    "OPTIONS": "",
+                    "DATA_TYPE": 5,
+                    "INIT": -9999,
+                    "INVERT": False,
+                    "EXTRA": "",
+                    "OUTPUT": os.path.join(
+                        tmp_dir, f"block_top_{colname}.tif"
+                    ),
+                },
+            )["OUTPUT"]
+
+            # Keep the values only when there is no building at this position
+            output_file_path = processing.run(
+                "gdal:rastercalculator",
+                {
+                    "INPUT_A": block_base,
+                    "BAND_A": 1,
+                    "INPUT_B": block_top,
+                    "BAND_B": 1,
+                    "INPUT_C": interp_out,
+                    "BAND_C": 1,
+                    "INPUT_D": None,
+                    "BAND_D": None,
+                    "INPUT_E": None,
+                    "BAND_E": None,
+                    "INPUT_F": None,
+                    "BAND_F": None,
+                    "FORMULA": f"((A == -9999) + (A < {z_i})) * ((B == -9999) + (B < {z_i})) * C",
+                    "NO_DATA": None,
+                    "EXTENT_OPT": 0,
+                    "PROJWIN": None,
+                    "RTYPE": 5,
+                    "OPTIONS": "",
+                    "EXTRA": "",
+                    "OUTPUT": outputFilePathAndNameBaseRaster
+                    + OUTPUT_RASTER_EXTENSION,
+                },
+            )["OUTPUT"]
     # Else directly save the result of the interpolation
     else:
         output_file_path = (

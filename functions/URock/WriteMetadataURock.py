@@ -1,9 +1,11 @@
 from builtins import str
+import os
 
 # This file prints out run information used for each specific run
 from time import strftime
 
 from .GlobalVariables import *
+from . import DataUtil
 
 
 def writeRunInfo(
@@ -21,6 +23,9 @@ def writeRunInfo(
     profileFile,
     meshSize,
     dz,
+    baseHeightBuild=None,
+    nGroundedByRule=None,
+    nFloating=None,
 ):
 
     # with open(folderPath + '/RunInfoSOLWEIG.txt', 'w') as file:           	#FO#
@@ -42,6 +47,33 @@ def writeRunInfo(
             file.write("\n")
             file.write("Building height (attribute name): " + heightBuild)
             file.write("\n")
+            if baseHeightBuild:
+                threshold_m = DataUtil.grounding_threshold_m(
+                    dz, G=MIN_CLEARANCE_CELLS
+                )
+                file.write(
+                    "Building base height (attribute name): "
+                    + str(baseHeightBuild)
+                )
+                file.write("\n")
+                file.write(
+                    f"Grounding threshold: base < {MIN_CLEARANCE_CELLS} x vertical resolution "
+                    f"(= {threshold_m:g} m at dz={dz} m)"
+                )
+            else:
+                file.write(
+                    "Building base height (attribute name): None (default 0)"
+                )
+            file.write("\n")
+            if nGroundedByRule is not None:
+                file.write(
+                    "Buildings grounded by clearance rule: "
+                    + str(nGroundedByRule)
+                )
+                file.write("\n")
+            if nFloating is not None:
+                file.write("Floating buildings: " + str(nFloating))
+                file.write("\n")
         else:
             file.write("No building data used")
             file.write("\n")
@@ -109,6 +141,101 @@ def writeRunInfo(
 
         file.write("\n")
         file.close()
+
+
+def appendBaseHeightStats(
+    folderPath,
+    baseHeightBuild=None,
+    nGroundedByRule=0,
+    nFloating=0,
+    dz=None,
+    G=MIN_CLEARANCE_CELLS,
+    groundedByRuleDetails=None,
+):
+    """Append building base-height grounding/floating counts to RunInfoURock.txt
+    if that metadata file already exists in folderPath."""
+    if not folderPath:
+        return
+    run_info_path = os.path.join(folderPath, "RunInfoURock.txt")
+    if not os.path.exists(run_info_path):
+        return
+    with open(run_info_path, "a") as file:
+        file.write("BUILDING BASE HEIGHT SUMMARY\n")
+        file.write(
+            "Building base height (attribute name): "
+            + (str(baseHeightBuild) if baseHeightBuild else "None (default 0)")
+            + "\n"
+        )
+        if baseHeightBuild and dz is not None:
+            threshold_m = DataUtil.grounding_threshold_m(dz, G=G)
+            file.write(
+                f"Grounding threshold: base < {G} x vertical resolution "
+                f"(= {threshold_m:g} m at dz={dz} m)\n"
+            )
+        file.write(
+            "Buildings grounded by clearance rule: "
+            + str(nGroundedByRule)
+            + "\n"
+        )
+        if groundedByRuleDetails:
+            from . import loadData
+
+            grounded_msg = loadData.format_grounded_by_rule_msg(
+                groundedByRuleDetails, max_items=50
+            )
+            if grounded_msg:
+                file.write(grounded_msg + "\n")
+        file.write("Floating buildings: " + str(nFloating) + "\n")
+        file.write("\n")
+
+
+def formatLaneWarning(
+    nLaneCells,
+    windDirection,
+    nParallel=None,
+    nPerp=None,
+):
+    """Format the 1-cell lateral-gap warning message, splitting parallel-to-wind
+    (not mass-consistent) and perpendicular-to-wind (dead-end slots, benign)
+    counts when provided."""
+    if nParallel is not None and nPerp is not None:
+        return (
+            f"{int(nLaneCells)} fluid cells are in 1-cell gaps for wind "
+            f"direction {windDirection}: {int(nParallel)} parallel to wind "
+            f"(velocities not mass-consistent, known upstream solver limit), "
+            f"{int(nPerp)} perpendicular to wind (dead-end slots, benign)"
+        )
+    return (
+        f"{int(nLaneCells)} fluid cells are in 1-cell gaps for wind "
+        f"direction {windDirection}; velocities there are not "
+        f"mass-consistent (known upstream solver limit)"
+    )
+
+
+def appendLaneWarning(
+    folderPath,
+    nLaneCells,
+    windDirection,
+    message=None,
+    nParallel=None,
+    nPerp=None,
+):
+    """Append a 1-cell lateral-gap solver warning to RunInfoURock.txt
+    if that metadata file already exists in folderPath. Never blocks."""
+    if not folderPath or not nLaneCells or nLaneCells <= 0:
+        return
+    run_info_path = os.path.join(folderPath, "RunInfoURock.txt")
+    if not os.path.exists(run_info_path):
+        return
+    if message is None:
+        message = formatLaneWarning(
+            nLaneCells=nLaneCells,
+            windDirection=windDirection,
+            nParallel=nParallel,
+            nPerp=nPerp,
+        )
+    with open(run_info_path, "a") as file:
+        file.write("WARNING: " + message + "\n")
         # if metfileexist == 1:
         #     file.write('Meteorological file: ' + filePath_metfile)
         #     file.write('\n')

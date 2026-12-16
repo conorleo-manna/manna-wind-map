@@ -110,6 +110,7 @@ class URockAlgorithm(QgsProcessingAlgorithm):
     VERTICAL_RESOLUTION = "VERTICAL_RESOLUTION"
     # ID_FIELD_BUILD = "ID_FIELD_BUILD"
     HEIGHT_FIELD_BUILD = "HEIGHT_FIELD_BUILD"
+    BASE_HEIGHT_FIELD_BUILD = "BASE_HEIGHT_FIELD_BUILD"
     # ID_FIELD_VEG = "ID_FIELD_VEG"
     VEGETATION_CROWN_BASE_HEIGHT = "VEGETATION_CROWN_BASE_HEIGHT"
     VEGETATION_CROWN_TOP_HEIGHT = "VEGETATION_CROWN_TOP_HEIGHT"
@@ -149,6 +150,16 @@ class URockAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterField(
                 self.HEIGHT_FIELD_BUILD,
                 self.tr("Building height field"),
+                None,
+                self.BUILDING_TABLE_NAME,
+                QgsProcessingParameterField.DataType.Numeric,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.BASE_HEIGHT_FIELD_BUILD,
+                self.tr("Building base height field (optional)"),
                 None,
                 self.BUILDING_TABLE_NAME,
                 QgsProcessingParameterField.DataType.Numeric,
@@ -428,6 +439,9 @@ class URockAlgorithm(QgsProcessingAlgorithm):
         heightBuild = self.parameterAsString(
             parameters, self.HEIGHT_FIELD_BUILD, context
         )
+        baseHeightBuild = self.parameterAsString(
+            parameters, self.BASE_HEIGHT_FIELD_BUILD, context
+        )
         # Test whether the file has at least a single geometry
         if inputBuildinglayer and inputBuildinglayer.featureCount() > 0:
             build_file = str(inputBuildinglayer.dataProvider().dataSourceUri())
@@ -605,6 +619,7 @@ class URockAlgorithm(QgsProcessingAlgorithm):
             profileFile,
             meshSize,
             dz,
+            baseHeightBuild=baseHeightBuild or None,
         )
 
         # Make the calculations
@@ -651,6 +666,7 @@ class URockAlgorithm(QgsProcessingAlgorithm):
             thresholdIterations=THRESHOLD_ITERATIONS,
             idFieldBuild=None,  # idBuild,
             buildingHeightField=saf_id(heightBuild),
+            baseHeightBuild=saf_id(baseHeightBuild) or None,
             vegetationBaseHeight=saf_id(baseHeightVeg),
             vegetationTopHeight=saf_id(topHeightVeg),
             idVegetation=None,  # idVeg,
@@ -777,7 +793,8 @@ class URockAlgorithm(QgsProcessingAlgorithm):
             + "be provided by the user. Minimum attribute column"
             + ' for building file is "roof height" '
             + "(note that roofs are considered flats in the current version)"
-            + 'Minimum attribute column for vegetation file is "vegetation crown top height".'
+            + f' Optional "building base height" attribute: buildings are grounded iff raw base < {MIN_CLEARANCE_CELLS} x vertical resolution; floating buildings are blockage-only; overlapping a floating footprint with another building is an error.'
+            + ' Minimum attribute column for vegetation file is "vegetation crown top height".'
             "\n"
             "\n"
             "This tools requires Java. If Java is not installed on your system,"
