@@ -86,6 +86,9 @@ THRESHOLD_ITERATIONS = 1e-4  # Based on QUIC-URB default values (2021)
 NPOINTS_ELLIPSE = 100
 MESH_SIZE = 2
 DZ = 2
+# Minimum vertical clearance in grid cells (N = MIN_CLEARANCE_CELLS): a
+# building is grounded iff raw base < N x vertical resolution (= N * dz).
+MIN_CLEARANCE_CELLS = 2
 ALONG_WIND_ZONE_EXTEND = 60
 CROSS_WIND_ZONE_EXTEND = 40
 VERTICAL_EXTEND = 20
@@ -108,9 +111,13 @@ ELLIPSOID_MIN_LENGTH = float(MESH_SIZE) / 4
 GEOMETRY_MERGE_TOLERANCE = 0.05
 SNAPPING_TOLERANCE = 0.3
 GEOMETRY_SIMPLIFICATION_DISTANCE = 0.25
+# Maximum allowed interior intersection area (m^2) between a floating building
+# footprint and any other building footprint (abutting edges have area 0)
+OVERLAP_AREA_TOLERANCE = 0.01
 
 GEOM_FIELD = "THE_GEOM"
 ID_FIELD_BUILD = "ID_BUILD"
+SOURCE_ID_FIELD = "SOURCE_ID"
 ID_FIELD_BLOCK = "ID_BLOCK"
 ID_FIELD_STACKED_BLOCK = "ID_STACKED_BLOCK"
 ID_UPSTREAM_STACKED_BLOCK = ID_FIELD_STACKED_BLOCK
@@ -126,6 +133,10 @@ ID_POINT_Z = "ID_Z"
 HEIGHT_FIELD = "HEIGHT_ROO"
 BASE_HEIGHT_FIELD = "BASE_HEIGHT"
 CAVITY_BASE_HEIGHT_FIELD = "CAVITY_BASE_HEIGHT"
+# Block base height field (0 for grounded blocks; > 0 for floating blocks)
+BLOCK_BASE_FIELD = "BLOCK_BASE"
+# Raw input building base height field (carried during loader validation/warnings)
+RAW_BASE_FIELD = "RAW_BASE"
 VEGETATION_CROWN_BASE_HEIGHT = "MIN_HEIGHT"
 VEGETATION_CROWN_TOP_HEIGHT = "MAX_HEIGHT"
 TOP_CANOPY_HEIGHT_POINT = "MAX_CANOPY_HEIGHT"
@@ -262,5 +273,6 @@ LON = "lon"
 WINDSPEED_X = "windSpeed_x"
 WINDSPEED_Y = "windSpeed_y"
 WINDSPEED_Z = "windSpeed_z"
+SOLID = "solid"
 LEVELS = "Levels"
 WINDSPEED_PROFILE = "windSpeed"

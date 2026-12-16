@@ -19,6 +19,7 @@ from . import CalculatesIndicators
 from . import InitWindField
 from . import DataUtil
 from . import WindSolver
+from . import WriteMetadataURock
 import datetime
 import time
 import numpy as np
@@ -76,6 +77,7 @@ def main(
     debug=DEBUG,
     profileType=PROFILE_TYPE,
     verticalProfileFile=None,
+    baseHeightBuild=None,
 ):
     # If the function is called within QGIS, a feedback is sent into the QGIS
     # interface
@@ -197,7 +199,7 @@ def main(
     )
 
     # Load data
-    loadData.loadData(
+    baseStats = loadData.loadData(
         fromCad=False,
         prefix=prefix,
         idFieldBuild=idFieldBuild,
@@ -210,7 +212,21 @@ def main(
         buildingFilePath=buildingFilePath,
         vegetationFilePath=vegetationFilePath,
         srid=srid,
+        baseHeightBuild=baseHeightBuild,
+        dz=dz,
+        meshSize=meshSize,
+        feedback=feedback,
     )
+    if baseStats is not None:
+        WriteMetadataURock.appendBaseHeightStats(
+            outputFilePath,
+            baseHeightBuild=baseStats.get("baseHeightBuild"),
+            nGroundedByRule=baseStats.get("n_grounded_by_rule", 0),
+            nFloating=baseStats.get("n_floating", 0),
+            dz=baseStats.get("dz", dz),
+            G=baseStats.get("G", MIN_CLEARANCE_CELLS),
+            groundedByRuleDetails=baseStats.get("grounded_by_rule_details"),
+        )
 
     timeStartCalculation = time.time()
 
@@ -262,12 +278,47 @@ def main(
         VEGETATION_TABLE_NAME: VEGETATION_TABLE_NAME,
     }
 
+    # Detect whether any floating block (BLOCK_BASE > 0) exists.
+    # When floating blocks exist, compute the rotation centre from the grounded
+    # stacked blocks plus vegetation only (falling back to all obstacles if
+    # there are no grounded obstacles), so floating buildings outside the
+    # grounded extent do not shift the rotation pivot and perturb grounded
+    # Röckle zones or inflow roughness. With no floating block, pass None so
+    # Obstacles.windRotation runs the exact legacy path.
+    cursor.execute(
+        safe("SELECT COUNT(*) FROM {0} WHERE {1} > 0").format(
+            stackedBlockTable, BLOCK_BASE_FIELD
+        )
+    )
+    hasFloatingBlocks = cursor.fetchall()[0][0] > 0
+
+    rotationCenterCoordinates = None
+    if hasFloatingBlocks:
+        cursor.execute(
+            safe("""
+            SELECT  ST_XMAX(ST_EXTENT({0})),
+                    ST_YMAX(ST_EXTENT({0}))
+            FROM    (
+                SELECT {0} FROM ST_EXPLODE('(SELECT {0} FROM {1} WHERE {2} = 0)')
+                UNION ALL
+                SELECT {0} FROM ST_EXPLODE('(SELECT {0} FROM {3})')
+            )""").format(
+                GEOM_FIELD,
+                stackedBlockTable,
+                BLOCK_BASE_FIELD,
+                VEGETATION_TABLE_NAME,
+            )
+        )
+        groundedCenter = cursor.fetchall()[0]
+        if groundedCenter[0] is not None and groundedCenter[1] is not None:
+            rotationCenterCoordinates = groundedCenter
+
     # Rotate obstacles
     dicRotatedTables, rotationCenterCoordinates = Obstacles.windRotation(
         cursor=cursor,
         dicOfInputTables=dicOfObstacles,
         rotateAngle=windDirection,
-        rotationCenterCoordinates=None,
+        rotationCenterCoordinates=rotationCenterCoordinates,
         prefix=prefix,
     )
 
@@ -280,9 +331,31 @@ def main(
         cursor, rotatedStackedBlocks, prefix=prefix
     )
 
+    # Build ZONE table = ALL stacked blocks where BLOCK_BASE = 0.
+    # Floating blocks (BLOCK_BASE > 0) are blockage-only and get no
+    # Röckle zones; ALL is kept for voxelisation (identifyBuildPoints) and
+    # the stacked_blocks saveTable output. When no floating block exists,
+    # ZONE equals ALL so grounded results stay bitwise identical.
+    if hasFloatingBlocks:
+        rotatedPropStackedBlocksZone = DataUtil.prefix(
+            "ROTATED_PROP_STACKED_BLOCKS_ZONE", prefix=prefix
+        )
+        cursor.execute(
+            safe("""
+                DROP TABLE IF EXISTS {0};
+                CREATE TABLE {0} AS SELECT * FROM {1} WHERE {2} = 0
+            """).format(
+                rotatedPropStackedBlocksZone,
+                rotatedPropStackedBlocks,
+                BLOCK_BASE_FIELD,
+            )
+        )
+    else:
+        rotatedPropStackedBlocksZone = rotatedPropStackedBlocks
+
     # Calculates obstacles properties
     obstaclePropertiesTable = CalculatesIndicators.obstacleProperties(
-        cursor=cursor, obstaclesTable=rotatedPropStackedBlocks, prefix=prefix
+        cursor=cursor, obstaclesTable=rotatedPropStackedBlocksZone, prefix=prefix
     )
 
     # Calculates obstacle zone properties
@@ -312,6 +385,13 @@ def main(
         upwindTable=upwindInitedTable,
         stackedBlockTable=rotatedStackedBlocks,
         vegetationTable=rotatedVegetation,
+    )
+    CalculatesIndicators.check_floating_roughness(
+        has_floating=hasFloatingBlocks,
+        profile_type=profileType,
+        z0=z0,
+        d=d,
+        Hr=Hr,
     )
 
     # Print some of the roughness properties for the zone
@@ -577,6 +657,7 @@ def main(
             dicOfBuildRockleZoneTable,
             dicOfVegRockleZoneTable,
             rotatedPropStackedBlocks,
+            rotatedPropStackedBlocksZone,
             rotatedVegetation,
         ) = Zones.identifyImpactingStackedBlocks(
             cursor=cursor,
@@ -584,6 +665,7 @@ def main(
             dicOfVegRockleZoneTable=dicOfVegRockleZoneTable,
             impactedZone=smallStudyZone,
             stackedBlocksTable=rotatedPropStackedBlocks,
+            stackedBlocksZoneTable=rotatedPropStackedBlocksZone,
             vegetationTable=rotatedVegetation,
             crossWindExtend=crossWindZoneExtend,
             prefix=prefix,
@@ -599,11 +681,14 @@ def main(
             return {}
 
     # Creates the grid of points
+    gridInputTables = dict(
+        dicOfBuildRockleZoneTable, **dicOfVegRockleZoneTable
+    )
+    if hasFloatingBlocks:
+        gridInputTables[BUILDING_TABLE_NAME] = rotatedPropStackedBlocks
     gridPoint = InitWindField.createGrid(
         cursor=cursor,
-        dicOfInputTables=dict(
-            dicOfBuildRockleZoneTable, **dicOfVegRockleZoneTable
-        ),
+        dicOfInputTables=gridInputTables,
         srid=srid,
         alongWindZoneExtend=alongWindZoneExtend,
         crossWindZoneExtend=crossWindZoneExtend,
@@ -887,6 +972,33 @@ def main(
     buildGrid3D = np.array(
         [buildGrid3D.xs(i, level=0).unstack().values for i in range(0, nx)]
     )
+    # Check for fluid cells in 1-cell lateral gaps (pre-existing upstream
+    # solver limit); split by parallel-to-wind (not mass-consistent) vs
+    # perpendicular-to-wind (dead-end slots, benign) without computing a
+    # discarded 3x3x3 dilation. Warn to log/feedback and metadata, never blocks.
+    solidGrid3D = buildGrid3D == 0
+    laneParallel, lanePerp = DataUtil.lane_mask_by_axis(solidGrid3D)
+    nParallel = int(laneParallel.sum())
+    nPerp = int(lanePerp.sum())
+    nLaneCells = int((laneParallel | lanePerp).sum())
+    if nLaneCells > 0:
+        laneWarnMsg = WriteMetadataURock.formatLaneWarning(
+            nLaneCells=nLaneCells,
+            windDirection=windDirection,
+            nParallel=nParallel,
+            nPerp=nPerp,
+        )
+        print("WARNING: " + laneWarnMsg)
+        if feedback:
+            feedback.pushWarning(laneWarnMsg)
+        WriteMetadataURock.appendLaneWarning(
+            outputFilePath,
+            nLaneCells=nLaneCells,
+            windDirection=windDirection,
+            message=laneWarnMsg,
+            nParallel=nParallel,
+            nPerp=nPerp,
+        )
     u0 = np.array(
         [df_wind0[U].xs(i, level=0).unstack().values for i in range(0, nx)]
     )
@@ -1137,6 +1249,7 @@ def main(
         prefix_name=prefix,
         stacked_blocks=outputDataAbs["stacked_blocks"],
         tmp_dir=tmp_dir_unique,
+        solid=solidGrid3D.astype(np.int8),
     )
 
     # Save also the initialisation field if needed
@@ -1162,6 +1275,7 @@ def main(
             prefix_name=prefix,
             stacked_blocks=outputDataAbs["stacked_blocks"],
             tmp_dir=tmp_dir_unique,
+            solid=solidGrid3D.astype(np.int8),
         )
     else:
         dicVectorTables_ini = None

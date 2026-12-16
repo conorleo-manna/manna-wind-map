@@ -1175,6 +1175,7 @@ def identifyImpactingStackedBlocks(
     vegetationTable,
     crossWindExtend,
     prefix,
+    stackedBlocksZoneTable=None,
 ):
     """Identify all stacked blocks potentially impacting a given impacted zone.
     This is done in 3 steps
@@ -1390,6 +1391,30 @@ def identifyImpactingStackedBlocks(
         )
     )
 
+    # Impacted subset of the ZONE (grounded-only) stacked blocks table.
+    # When no floating block exists (stackedBlocksZoneTable is None or equals
+    # stackedBlocksTable), reuse outputStackedBlocks verbatim.
+    if (
+        stackedBlocksZoneTable is None
+        or stackedBlocksZoneTable == stackedBlocksTable
+    ):
+        outputStackedBlocksZone = outputStackedBlocks
+    else:
+        outputStackedBlocksZone = DataUtil.prefix(
+            "IMPACTING_STACKED_BLOCKS_ZONE", prefix=prefix
+        )
+        cursor.execute(
+            safe("""
+            DROP TABLE IF EXISTS {0};
+            CREATE TABLE {0}
+                AS SELECT * FROM {1} WHERE {2} = 0
+            """).format(
+                outputStackedBlocksZone,
+                outputStackedBlocks,
+                BLOCK_BASE_FIELD,
+            )
+        )
+
     # Select the Rôckle zones corresponding to the stacked blocks selection
     selectionBuildQueries = [
         safe("""
@@ -1403,7 +1428,7 @@ def identifyImpactingStackedBlocks(
         """).format(
             dicOfSelectedBuildZones[t],
             dicOfBuildRockleZoneTable[t],
-            outputStackedBlocks,
+            outputStackedBlocksZone,
             ID_FIELD_STACKED_BLOCK,
             DataUtil.createIndex(
                 tableName=dicOfBuildRockleZoneTable[t],
@@ -1418,7 +1443,7 @@ def identifyImpactingStackedBlocks(
         safe("""{0}; {1}
                    """).format(
             DataUtil.createIndex(
-                tableName=outputStackedBlocks,
+                tableName=outputStackedBlocksZone,
                 fieldName=ID_FIELD_STACKED_BLOCK,
                 isSpatial=False,
             ),
@@ -1503,5 +1528,6 @@ def identifyImpactingStackedBlocks(
         dicOfSelectedBuildZones,
         dicOfSelectedVegZones,
         outputStackedBlocks,
+        outputStackedBlocksZone,
         outputVegetation,
     )
